@@ -4,6 +4,7 @@ import {
   getPendingStockReceipts,
   postApproveStockReceipt,
   postRejectStockReceipt,
+  postVoidStockReceipt,
   getStockReceiptHistory,
 } from '../controllers/stockReceipt.controller.js';
 import { requireAuth, requireRole, requireShopAccess } from '../middleware/auth.js';
@@ -11,6 +12,7 @@ import { validate } from '../middleware/validate.js';
 import {
   createStockReceiptSchema,
   rejectStockReceiptSchema,
+  voidStockReceiptSchema,
   idParamSchema,
   listStockReceiptsQuerySchema,
 } from '../validators/stockReceipt.validators.js';
@@ -46,6 +48,15 @@ router.post(
   validate(idParamSchema, 'params'),
   validate(rejectStockReceiptSchema),
   postRejectStockReceipt
+);
+
+router.post(
+  '/:id/void',
+  requireAuth,
+  requireRole(ROLES.OWNER),
+  validate(idParamSchema, 'params'),
+  validate(voidStockReceiptSchema),
+  postVoidStockReceipt
 );
 
 export default router;

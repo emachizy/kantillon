@@ -52,6 +52,25 @@ const stockReceiptSchema = new Schema(
       ref: 'InventoryTransaction',
       default: null,
     },
+    // Void = "this receipt was approved by mistake" (wrong quantity, never
+    // actually delivered, etc). Unlike reject, it undoes an APPROVED
+    // receipt's ledger effect — by posting an opposing REVERSAL
+    // InventoryTransaction, never by deleting or editing the original one
+    // (see models/InventoryTransaction.js "append-only" comment). voidProcessing
+    // is an in-flight claim flag, same pattern as StockVarianceResolution's
+    // reversalProcessing: true only for the brief window between claiming an
+    // APPROVED receipt for voiding and the reversal ledger effect existing,
+    // so a crash in that window is a visible, queryable state rather than a
+    // silently stuck or double-reversed receipt.
+    voidProcessing: { type: Boolean, default: false },
+    voidedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    voidedAt: { type: Date, default: null },
+    voidReason: { type: String, trim: true },
+    reversalInventoryTransactionId: {
+      type: Schema.Types.ObjectId,
+      ref: 'InventoryTransaction',
+      default: null,
+    },
   },
   { timestamps: true }
 );

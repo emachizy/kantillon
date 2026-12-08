@@ -7,7 +7,7 @@ import { ApiError } from '../utils/ApiError.js';
 import { AUDIT_ACTIONS } from '../utils/constants.js';
 import { recordAudit } from './auditService.js';
 import { getInventoryBalance } from './inventoryService.js';
-import { getLatestClosedBusinessDate } from './dailySalesReportService.js';
+import { getLatestClosedBusinessDate, resolvePostingBusinessDate } from './dailySalesReportService.js';
 import { getLagosBusinessDate, isFutureBusinessDate } from '../utils/businessDate.js';
 import { runWithOptionalTransaction } from '../utils/transactionRunner.js';
 
@@ -317,6 +317,137 @@ export async function rejectStockReceipt({ id, reason, actingUser, req }) {
   });
 
   return { receipt: updatedReceipt };
+}
+
+// Undo an already-APPROVED receipt's stock effect — e.g. it was entered
+// twice, the quantity was wrong, or the delivery never actually happened.
+// This is the supported alternative to editing/deleting StockReceipt or
+// InventoryTransaction documents directly in the database: it posts a new
+// REVERSAL ledger transaction opposing the original (never edits history —
+// see models/InventoryTransaction.js) and marks the receipt VOIDED,
+// preserving both the original approval and the correction in the audit
+// trail.
+//
+// Sequence (mirrors reverseStockVarianceResolution in
+// stockVarianceResolutionService.js):
+//   1. Atomic claim: status APPROVED, voidProcessing false -> true. Status
+//      itself stays APPROVED until the reversal below is real.
+//   2. Create the opposing REVERSAL InventoryTransaction (direction OUT —
+//      every STOCK_RECEIPT transaction is IN, enforced by
+//      REQUIRED_DIRECTION_BY_TYPE).
+//   3. Finalize: status -> VOIDED, voidProcessing -> false, void metadata +
+//      reversalInventoryTransactionId set.
+// A crash between 1 and 3: if the reversal transaction was never created,
+// release the claim (receipt is unchanged, voidable again). If it WAS
+// created but finalize failed, the ledger effect is real and must not be
+// discarded — the receipt is left stranded APPROVED + voidProcessing=true,
+// a visible manual-review state, never silently cleared.
+export async function voidStockReceipt({ id, reason, actingUser, req }) {
+  const claimed = await StockReceipt.findOneAndUpdate(
+    { _id: id, status: 'APPROVED', voidProcessing: false },
+    { voidProcessing: true },
+    { new: true }
+  );
+
+  if (!claimed) {
+    const current = await StockReceipt.findById(id);
+    if (!current) throw ApiError.notFound('Stock receipt not found');
+    if (current.status === 'APPROVED' && current.voidProcessing) {
+      throw ApiError.conflict('This receipt is currently being voided by another request; try again shortly');
+    }
+    throw ApiError.conflict(`Stock receipt is ${current.status} and cannot be voided`);
+  }
+
+  if (!claimed.inventoryTransactionId) {
+    // eslint-disable-next-line no-console
+    console.error('[STOCK_RECEIPT_ORPHANED]', { receiptId: id, action: 'void' });
+    await StockReceipt.updateOne({ _id: id }, { voidProcessing: false });
+    throw ApiError.internal('This stock receipt has no linked inventory transaction and cannot be voided');
+  }
+
+  const now = new Date();
+  let postingBusinessDate;
+  try {
+    postingBusinessDate = await resolvePostingBusinessDate(
+      claimed.shopId,
+      claimed.productId,
+      claimed.businessDate
+    );
+  } catch (err) {
+    await StockReceipt.updateOne({ _id: id }, { voidProcessing: false });
+    throw err;
+  }
+
+  let reversalTxn;
+  try {
+    reversalTxn = await InventoryTransaction.create({
+      shopId: claimed.shopId,
+      productId: claimed.productId,
+      type: 'REVERSAL',
+      direction: 'OUT',
+      quantity: claimed.quantity,
+      referenceType: 'STOCK_RECEIPT',
+      referenceId: claimed._id,
+      status: 'APPROVED',
+      createdBy: actingUser._id,
+      approvedBy: actingUser._id,
+      approvedAt: now,
+      businessDate: postingBusinessDate,
+      notes: reason,
+      effectKey: `stock-receipt:${claimed._id}:void`,
+    });
+  } catch (err) {
+    // The ledger effect never came to exist — release the claim, leaving
+    // the receipt exactly as it was (still APPROVED, voidable again).
+    await StockReceipt.updateOne({ _id: id }, { voidProcessing: false }).catch((revertErr) => {
+      // eslint-disable-next-line no-console
+      console.error('[STOCK_RECEIPT_VOID_REVERT_FAILURE]', { id, revertErr });
+    });
+    // eslint-disable-next-line no-console
+    console.error('[STOCK_RECEIPT_VOID_PARTIAL_FAILURE]', { id, originalError: err });
+    throw ApiError.internal('Failed to void stock receipt consistently. Please try again.');
+  }
+
+  const updatedReceipt = await StockReceipt.findOneAndUpdate(
+    { _id: id },
+    {
+      status: 'VOIDED',
+      voidProcessing: false,
+      voidedBy: actingUser._id,
+      voidedAt: now,
+      voidReason: reason,
+      reversalInventoryTransactionId: reversalTxn._id,
+    },
+    { new: true }
+  )
+    .populate(RECEIPT_POPULATE)
+    .catch((finalizeErr) => {
+      // eslint-disable-next-line no-console
+      console.error('[STOCK_RECEIPT_VOID_FINALIZE_FAILURE]', {
+        id,
+        reversalTransactionId: reversalTxn._id,
+        finalizeErr,
+      });
+      throw ApiError.internal(
+        'The reversal ledger effect was posted, but the stock receipt could not be finalized as voided. ' +
+          'This requires manual review — see server logs for STOCK_RECEIPT_VOID_FINALIZE_FAILURE.'
+      );
+    });
+
+  await recordAudit({
+    req,
+    userId: actingUser._id,
+    shopId: updatedReceipt.shopId._id,
+    action: AUDIT_ACTIONS.STOCK_RECEIPT_VOIDED,
+    entityType: 'StockReceipt',
+    entityId: updatedReceipt._id,
+    previousValue: { status: 'APPROVED' },
+    newValue: { status: 'VOIDED' },
+    reason,
+  });
+
+  const balance = await getInventoryBalance(updatedReceipt.shopId._id, updatedReceipt.productId._id);
+  return { receipt: updatedReceipt, reversalTransaction: reversalTxn, balance };
 }
 
 export async function listPendingStockReceipts() {

@@ -21,6 +21,10 @@ export const rejectStockReceiptSchema = z.object({
   reason: z.string().trim().min(1, 'A rejection reason is required').max(500),
 });
 
+export const voidStockReceiptSchema = z.object({
+  reason: z.string().trim().min(1, 'A reason is required to void a stock receipt').max(500),
+});
+
 export const idParamSchema = z.object({
   id: objectIdSchema,
 });

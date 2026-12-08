@@ -26,6 +26,11 @@ export async function rejectReceipt(id, reason) {
   return data.data;
 }
 
+export async function voidReceipt(id, reason) {
+  const { data } = await apiClient.post(`/stock-receipts/${id}/void`, { reason });
+  return data.data;
+}
+
 export async function fetchReceiptHistory(params = {}) {
   const { data } = await apiClient.get('/stock-receipts', { params });
   return data.data.receipts;

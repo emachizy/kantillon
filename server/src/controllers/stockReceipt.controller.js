@@ -2,6 +2,7 @@ import {
   submitStockReceipt,
   approveStockReceipt,
   rejectStockReceipt,
+  voidStockReceipt,
   listPendingStockReceipts,
   listStockReceipts,
 } from '../services/stockReceiptService.js';
@@ -49,6 +50,16 @@ export const postRejectStockReceipt = catchAsync(async (req, res) => {
     req,
   });
   sendSuccess(res, { data: { receipt } });
+});
+
+export const postVoidStockReceipt = catchAsync(async (req, res) => {
+  const { receipt, reversalTransaction, balance } = await voidStockReceipt({
+    id: req.params.id,
+    reason: req.body.reason,
+    actingUser: req.user,
+    req,
+  });
+  sendSuccess(res, { data: { receipt, reversalTransaction, balance } });
 });
 
 export const getStockReceiptHistory = catchAsync(async (req, res) => {

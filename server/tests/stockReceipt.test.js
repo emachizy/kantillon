@@ -315,6 +315,155 @@ describe('POST /api/stock-receipts/:id/approve and /reject', () => {
   });
 });
 
+describe('POST /api/stock-receipts/:id/void', () => {
+  it('lets OWNER void an approved receipt, posting a reversal that removes its stock effect', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product, { quantity: 500 });
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    await owner.post(`/api/stock-receipts/${receiptId}/approve`);
+
+    const voidRes = await owner
+      .post(`/api/stock-receipts/${receiptId}/void`)
+      .send({ reason: 'Entered twice by mistake' });
+
+    expect(voidRes.status).toBe(200);
+    expect(voidRes.body.data.receipt.status).toBe('VOIDED');
+    expect(voidRes.body.data.receipt.voidReason).toBe('Entered twice by mistake');
+    expect(voidRes.body.data.reversalTransaction.type).toBe('REVERSAL');
+    expect(voidRes.body.data.reversalTransaction.direction).toBe('OUT');
+    expect(voidRes.body.data.balance).toBe(0);
+
+    const inventoryRes = await owner.get(`/api/inventory/shop/${shopA._id}`);
+    const line = inventoryRes.body.data.inventory.find(
+      (i) => i.product.id === product._id.toString()
+    );
+    expect(line.balance).toBe(0);
+
+    // The original APPROVED-at-the-time transaction is never edited —
+    // both it and the opposing reversal remain, each independently visible.
+    const transactions = await InventoryTransaction.find({ shopId: shopA._id, productId: product._id });
+    expect(transactions).toHaveLength(2);
+    expect(transactions.filter((t) => t.status === 'APPROVED')).toHaveLength(2);
+  });
+
+  it('rejects a salesperson attempting to void a receipt', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product);
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    await owner.post(`/api/stock-receipts/${receiptId}/approve`);
+
+    const voidRes = await sales.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'no' });
+    expect(voidRes.status).toBe(403);
+  });
+
+  it('requires a reason to void', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product);
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    await owner.post(`/api/stock-receipts/${receiptId}/approve`);
+
+    const voidRes = await owner.post(`/api/stock-receipts/${receiptId}/void`).send({});
+    expect(voidRes.status).toBe(400);
+  });
+
+  it('returns 409 when voiding a receipt that is still PENDING', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product);
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    const voidRes = await owner.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'test' });
+
+    expect(voidRes.status).toBe(409);
+  });
+
+  it('returns 409 when voiding an already-voided receipt', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product);
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    await owner.post(`/api/stock-receipts/${receiptId}/approve`);
+    await owner.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'first void' });
+    const second = await owner.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'second void' });
+
+    expect(second.status).toBe(409);
+  });
+
+  it('returns 409 when voiding a rejected receipt', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product);
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    await owner.post(`/api/stock-receipts/${receiptId}/reject`).send({ reason: 'bad delivery' });
+    const voidRes = await owner.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'test' });
+
+    expect(voidRes.status).toBe(409);
+  });
+
+  it('under real concurrency, exactly one of two simultaneous void requests wins and the reversal is only posted once', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product, { quantity: 500 });
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    await owner.post(`/api/stock-receipts/${receiptId}/approve`);
+
+    const [first, second] = await Promise.all([
+      owner.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'race A' }),
+      owner.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'race B' }),
+    ]);
+
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual([200, 409]);
+
+    const inventoryRes = await owner.get(`/api/inventory/shop/${shopA._id}`);
+    const line = inventoryRes.body.data.inventory.find(
+      (i) => i.product.id === product._id.toString()
+    );
+    expect(line.balance).toBe(0);
+  });
+
+  it('creates a STOCK_RECEIPT_VOIDED audit entry', async () => {
+    const { shopA, product } = await setup();
+    const sales = await loginAgent(app, 'sales@test.dev');
+    const submitRes = await submitReceipt(sales, shopA, product);
+    const receiptId = submitRes.body.data.receipt._id;
+
+    const owner = await loginAgent(app, 'owner@test.dev');
+    await owner.post(`/api/stock-receipts/${receiptId}/approve`);
+    await owner.post(`/api/stock-receipts/${receiptId}/void`).send({ reason: 'wrong quantity entered' });
+
+    const entry = await AuditLog.findOne({ action: 'STOCK_RECEIPT_VOIDED' });
+    expect(entry).not.toBeNull();
+    expect(entry.entityId.toString()).toBe(receiptId);
+    expect(entry.reason).toBe('wrong quantity entered');
+  });
+
+  it('returns 404 when voiding a nonexistent receipt', async () => {
+    await setup();
+    const owner = await loginAgent(app, 'owner@test.dev');
+    const fakeId = new mongoose.Types.ObjectId().toString();
+
+    const res = await owner.post(`/api/stock-receipts/${fakeId}/void`).send({ reason: 'test' });
+    expect(res.status).toBe(404);
+  });
+});
+
 describe('standalone-MongoDB partial-failure compensation on submission', () => {
   it('leaves no orphaned StockReceipt if InventoryTransaction creation fails', async () => {
     const { shopA, product } = await setup();
